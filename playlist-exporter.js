@@ -22,7 +22,7 @@
     if (window.__playlistExporterV4ExtensionLoaded) return;
     window.__playlistExporterV4ExtensionLoaded = true;
 
-// Playlist Exporter 4.2.6 — Extension build
+// Playlist Exporter 4.2.7 — Extension build
 // Spicetify extension: per-playlist CSV profiles, scheduling, presets, persistent summaries, album art export.
 
 const React = Spicetify.React;
@@ -521,7 +521,7 @@ function numericValue(...values) {
   }
   return null;
 }
-function maxNumericValue(...values) { const nums=values.map((v)=>numericValue(v)).filter((v)=>v!=null); return nums.length ? Math.max(...nums) : null; }
+function firstNumericValue(...values) { for (const v of values) { const n=numericValue(v); if (n!=null) return n; } return null; }
 
 function normalizeUri(value) {
   if (!value || typeof value !== "string") return "";
@@ -547,6 +547,7 @@ function flattenRootlist(rows) {
   walk(rows); return output;
 }
 async function getRootlistRows() {
+  // desktop PlaylistAPI first, sp://core-playlist/rows is dead on newer Spotify builds
   const sources=[];
   try { const root=await cosmosGet(ROOTLIST_ENDPOINT); sources.push(...flattenRootlist(root?.rows||root?.items||[])); } catch(error){ console.warn("[Playlist Exporter] Cosmos rootlist failed:",error); }
   if (Spicetify.Platform?.RootlistAPI?.getContents) {
@@ -562,7 +563,10 @@ function normalizePlaylistMetadata(row,metadata,webData) {
   const owner=metadata?.owner||metadata?.playlist?.owner||row?.owner||row?.playlist?.owner||webData?.owner||{};
   const ownerName=firstDefined(owner?.display_name,owner?.name,owner?.username,row?.ownerName,"Unknown owner");
   const image=firstDefined(metadata?.images?.[0]?.url,metadata?.image?.url,metadata?.picture,metadata?.playlist?.picture,row?.picture,row?.image,row?.images?.[0]?.url,webData?.images?.[0]?.url);
-  const trackCount=maxNumericValue(metadata?.totalLength,metadata?.length,metadata?.playlist?.length,metadata?.items?.total,metadata?.tracks?.total,row?.totalLength,row?.length,row?.items?.total,row?.tracks?.total,webData?.items?.total,webData?.tracks?.total);
+  // trust PlaylistAPI count first, rootlist/web can be stale (skip 0 if fallback has a real count)
+  const primaryCount=firstNumericValue(metadata?.totalLength,metadata?.unfilteredTotalLength,metadata?.length,metadata?.playlist?.length,metadata?.items?.total,metadata?.tracks?.total);
+  const fallbackCount=firstNumericValue(webData?.items?.total,webData?.tracks?.total,row?.totalLength,row?.unfilteredTotalLength,row?.length,row?.items?.total,row?.tracks?.total);
+  const trackCount=(primaryCount!=null&&(primaryCount>0||!(fallbackCount>0)))?primaryCount:fallbackCount;
   return { id,uri,name:firstDefined(metadata?.name,metadata?.playlist?.name,row?.name,row?.playlist?.name,webData?.name,"Untitled playlist"),ownerName,image:spotifyImageUrl(image),trackCount };
 }
 async function enrichPlaylist(row) {
@@ -683,18 +687,36 @@ async function fetchTrackDetailsBatch(tracks,warnings) {
   const byId=new Map();
   tracks.forEach((track,index)=>{if(track.id&&!track.is_local){if(!byId.has(track.id))byId.set(track.id,[]);byId.get(track.id).push(index);}});
   const ids=Array.from(byId.keys());
+  if(!ids.length)return tracks;
+  let batchFailedCount=0,lastBatchError="",singleTrackDisabled=false,singleProbeFailures=0,singleFallbackFailedCount=0;
   for(let offset=0;offset<ids.length;offset+=50){
     const chunk=ids.slice(offset,offset+50);
+    // bail if /v1/tracks is dead/blocked so we don't spam hundreds of requests
+    if(singleTrackDisabled){batchFailedCount+=chunk.length;continue;}
     try{
       const data=await cosmosGet(`https://api.spotify.com/v1/tracks?ids=${encodeURIComponent(chunk.join(","))}`);
-      const details=Array.isArray(data?.tracks)?data.tracks:[];
-      details.forEach((detail,i)=>{const id=chunk[i];if(!detail||!byId.has(id))return;for(const index of byId.get(id))tracks[index]=mergeTrackDetail(tracks[index],detail);});
+      if(data?.error)throw new Error(data.error.message||`HTTP ${data.error.status||"error"}`);
+      if(!Array.isArray(data?.tracks))throw new Error("response did not include a tracks array");
+      data.tracks.forEach((detail,i)=>{const id=chunk[i];if(!detail||!byId.has(id))return;for(const index of byId.get(id))tracks[index]=mergeTrackDetail(tracks[index],detail);});
     }catch(error){
-      warnings.push(`Could not batch-load complete metadata for ${chunk.length} tracks: ${error?.message||"request failed"}.`);
-      for(const id of chunk){
-        try{const detail=await cosmosGet(`https://api.spotify.com/v1/tracks/${encodeURIComponent(id)}`);for(const index of byId.get(id)||[])tracks[index]=mergeTrackDetail(tracks[index],detail);}catch{}
+      batchFailedCount+=chunk.length;
+      lastBatchError=error?.message||"request failed";
+      if(!singleTrackDisabled){
+        for(const id of chunk){
+          if(singleProbeFailures>=3){singleTrackDisabled=true;break;}
+          try{
+            const detail=await cosmosGet(`https://api.spotify.com/v1/tracks/${encodeURIComponent(id)}`);
+            if(detail?.error||!detail?.id)throw new Error(detail?.error?.message||"invalid track response");
+            singleProbeFailures=0;
+            for(const index of byId.get(id)||[])tracks[index]=mergeTrackDetail(tracks[index],detail);
+          }catch{singleProbeFailures++;singleFallbackFailedCount++;}
+        }
       }
     }
+  }
+  if(batchFailedCount>0){
+    const suffix=singleTrackDisabled?" Single-track fallback was stopped after 3 consecutive failures.":singleFallbackFailedCount>0?` Single-track fallback also failed for ${singleFallbackFailedCount} track${singleFallbackFailedCount===1?"":"s"}.`:"";
+    warnings.push(`Could not batch-load complete track metadata for ${batchFailedCount} track${batchFailedCount===1?"":"s"} (${lastBatchError}).${suffix}`);
   }
   return tracks;
 }
@@ -772,17 +794,30 @@ async function prepareTracksForExport(tracks,profile,warnings) {
 async function fetchPlaylistTracksPlatform(uri) {
   const api=Spicetify.Platform?.PlaylistAPI; if(!api?.getPlaylist)return null;
   const playlist=await api.getPlaylist(uri); const items=playlist?.contents?.items||playlist?.items||playlist?.tracks?.items;
-  if(!Array.isArray(items))return null; return items.map((row,index)=>normalizeTrackRow(row,index)).filter(Boolean);
+  if(!Array.isArray(items))return null;
+  const tracks=items.map((row,index)=>normalizeTrackRow(row,index)).filter(Boolean);
+  const reportedTotal=firstNumericValue(playlist?.contents?.totalLength,playlist?.totalLength,playlist?.metadata?.totalLength,playlist?.contents?.unfilteredTotalLength,playlist?.unfilteredTotalLength,playlist?.metadata?.unfilteredTotalLength,playlist?.tracks?.total);
+  return { tracks, rawCount:items.length, reportedTotal };
 }
 async function fetchPlaylistTracksInternal(uri) {
   const endpoints=[`sp://core-playlist/v1/playlist/${uri}/rows`,`sp://core-playlist/v1/playlist/${uri}`]; let lastError=null;
-  for(const endpoint of endpoints){try{const data=await cosmosGet(endpoint);const rows=data?.rows||data?.items||data?.contents?.items||data?.playlist?.rows;if(!Array.isArray(rows))continue;const tracks=rows.map((row,index)=>normalizeTrackRow(row,index)).filter(Boolean);if(tracks.length)return tracks;}catch(error){lastError=error;}}
-  if(lastError)throw lastError; return [];
+  for(const endpoint of endpoints){try{const data=await cosmosGet(endpoint);const rows=data?.rows||data?.items||data?.contents?.items||data?.playlist?.rows;if(!Array.isArray(rows))continue;const tracks=rows.map((row,index)=>normalizeTrackRow(row,index)).filter(Boolean);const reportedTotal=firstNumericValue(data?.totalLength,data?.unfilteredTotalLength,data?.length,data?.playlist?.length);if(rows.length||tracks.length||reportedTotal===0)return { tracks, rawCount:rows.length, reportedTotal };}catch(error){lastError=error;}}
+  if(lastError)throw lastError; return { tracks:[], rawCount:0, reportedTotal:null };
 }
 async function fetchPlaylistTracksWebApi(playlistId) {
-  const tracks=[];let offset=0;const limit=50;
-  while(true){const data=await cosmosGet(`https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/items?limit=${limit}&offset=${offset}`);const items=Array.isArray(data?.items)?data.items:[];items.forEach((item,i)=>{const t=normalizeTrackRow(item,offset+i);if(t)tracks.push(t);});if(!data?.next||items.length===0)break;offset+=items.length;}
-  return tracks;
+  const tracks=[];let offset=0,rawCount=0,reportedTotal=null;const limit=50;
+  while(true){
+    const data=await cosmosGet(`https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/items?limit=${limit}&offset=${offset}`);
+    if(data?.error)throw new Error(data.error.message||`Web API error ${data.error.status||""}`.trim());
+    if(!data||!Array.isArray(data.items))throw new Error("Web API response did not include an items array");
+    if(reportedTotal==null)reportedTotal=firstNumericValue(data?.total);
+    const items=data.items;
+    rawCount+=items.length;
+    items.forEach((item,i)=>{const t=normalizeTrackRow(item,offset+i);if(t)tracks.push(t);});
+    if(!data?.next||items.length===0)break;
+    offset+=items.length;
+  }
+  return { tracks, rawCount, reportedTotal };
 }
 
 function adapterDedupe(tracks) {
@@ -792,21 +827,54 @@ function adapterDedupe(tracks) {
 }
 
 async function fetchPlaylistTracks(playlist,profile) {
-  const attempts=[],candidates=[],warnings=[];const expected=Number.isFinite(playlist.trackCount)?playlist.trackCount:null;
-  const record=(source,list)=>{const tracks=Array.isArray(list)?list:[];attempts.push(`${source}: ${tracks.length}`);if(tracks.length)candidates.push({source,tracks});return expected!=null&&expected>0&&tracks.length>=expected;};
-  try{const t=await fetchPlaylistTracksInternal(playlist.uri);if(record("core-playlist rows",t)){let tracks=adapterDedupe(t);await prepareTracksForExport(tracks,profile,warnings);return finalizeFetchedTracks(tracks,playlist,profile,warnings,"core-playlist rows",expected);}}catch(error){attempts.push(`core-playlist rows: ${error?.message||"failed"}`);}
-  try{const t=await fetchPlaylistTracksPlatform(playlist.uri);if(t==null)attempts.push("Spotify desktop API: unavailable");else if(record("Spotify desktop API",t)){let tracks=adapterDedupe(t);await prepareTracksForExport(tracks,profile,warnings);return finalizeFetchedTracks(tracks,playlist,profile,warnings,"Spotify desktop API",expected);}}catch(error){attempts.push(`Spotify desktop API: ${error?.message||"failed"}`);}
-  try{const t=await fetchPlaylistTracksWebApi(playlist.id);if(record("Web API",t)){let tracks=adapterDedupe(t);await prepareTracksForExport(tracks,profile,warnings);return finalizeFetchedTracks(tracks,playlist,profile,warnings,"Web API",expected);}}catch(error){attempts.push(`Web API: ${error?.message||"failed"}`);}
-  if(candidates.length){candidates.sort((a,b)=>b.tracks.length-a.tracks.length);const best=candidates[0];let tracks=adapterDedupe(best.tracks);await prepareTracksForExport(tracks,profile,warnings);return finalizeFetchedTracks(tracks,playlist,profile,warnings,best.source,expected);}
+  const attempts=[],candidates=[],warnings=[];const cachedExpected=Number.isFinite(playlist.trackCount)?playlist.trackCount:null;
+  const record=(source,result)=>{
+    const tracks=Array.isArray(result?.tracks)?result.tracks:[];
+    const rawCount=Number.isFinite(result?.rawCount)?result.rawCount:tracks.length;
+    const reportedTotal=Number.isFinite(result?.reportedTotal)?result.reportedTotal:null;
+    const expected=reportedTotal!=null?reportedTotal:cachedExpected;
+    attempts.push(`${source}: ${tracks.length}/${rawCount}${reportedTotal!=null?` (total ${reportedTotal})`:""}`);
+    const confirmedEmpty=expected===0&&rawCount===0&&!(cachedExpected>0);
+    if(tracks.length||confirmedEmpty)candidates.push({source,tracks,rawCount,reportedTotal,expected});
+    if(confirmedEmpty)return true;
+    return expected!=null&&expected>0&&rawCount>=expected;
+  };
+  const sources=[
+    ["Spotify desktop API",()=>fetchPlaylistTracksPlatform(playlist.uri)],
+    ["Web API",()=>fetchPlaylistTracksWebApi(playlist.id)],
+    ["core-playlist rows",()=>fetchPlaylistTracksInternal(playlist.uri)]
+  ];
+  for(const [name,fn] of sources){
+    try{
+      const result=await fn();
+      if(result==null){attempts.push(`${name}: unavailable`);continue;}
+      if(record(name,result)){
+        const normalizedCount=result.tracks.length;
+        const tracks=adapterDedupe(result.tracks);
+        await prepareTracksForExport(tracks,profile,warnings);
+        return finalizeFetchedTracks(tracks,playlist,profile,warnings,name,result.reportedTotal!=null?result.reportedTotal:cachedExpected,result.rawCount,normalizedCount);
+      }
+    }catch(error){attempts.push(`${name}: ${error?.message||"failed"}`);}
+  }
+  if(candidates.length){
+    candidates.sort((a,b)=>(b.tracks.length-a.tracks.length)||(b.rawCount-a.rawCount));
+    const best=candidates[0];
+    const normalizedCount=best.tracks.length;
+    const tracks=adapterDedupe(best.tracks);
+    await prepareTracksForExport(tracks,profile,warnings);
+    return finalizeFetchedTracks(tracks,playlist,profile,warnings,best.source,best.expected,best.rawCount,normalizedCount);
+  }
   throw new Error(`Spotify returned no readable tracks for "${playlist.name}". ${attempts.join("; ")}`);
 }
 
-function finalizeFetchedTracks(tracks,playlist,profile,warnings,source,expected) {
-  if(expected!=null&&expected>tracks.length)warnings.push(`Spotify reports about ${expected} playlist items, but the best readable source returned ${tracks.length}.`);
+function finalizeFetchedTracks(tracks,playlist,profile,warnings,source,expected,rawCount=tracks.length,normalizedCount=tracks.length) {
+  if(expected!=null&&rawCount<expected)warnings.push(`Spotify reports ${expected} playlist items, but ${source} returned ${rawCount} raw items (${tracks.length} exportable tracks).`);
+  const skippedItems=Math.max(0,rawCount-normalizedCount);
+  if(skippedItems>0)warnings.push(`${skippedItems} playlist item${skippedItems===1?" was":"s were"} skipped (podcast episodes, unsupported URIs, or unavailable entries).`);
   const localCount=tracks.filter((t)=>t.is_local).length; if(localCount)warnings.push(`${localCount} local track${localCount===1?" has":"s have"} limited Spotify metadata.`);
   const missingName=tracks.filter((t)=>!t.name).length; if(missingName)warnings.push(`${missingName} track${missingName===1?" is":"s are"} missing a track name.`);
   const missingArtists=tracks.filter((t)=>!t.artists?.length).length; if(missingArtists)warnings.push(`${missingArtists} track${missingArtists===1?" is":"s are"} missing artist metadata.`);
-  return { tracks, warnings, source, expected };
+  return { tracks, warnings, source, expected, rawCount };
 }
 
 function formatTrackDuration(ms) {
@@ -1160,7 +1228,7 @@ function PlaylistExporterApp() {
     h("style",{dangerouslySetInnerHTML:{__html:APP_CSS}}),
     h("main",{className:"pe4-app"},
       h("header",{className:"pe4-header"},
-        h("div",{className:"pe4-title-wrap"},h("div",{className:"pe4-logo"},h(Icon,{name:"download",size:22})),h("div",null,h("h1",{className:"pe4-title"},"Playlist Exporter v4.2.6"),h("p",{className:"pe4-subtitle"},"Independent export profiles, schedules, folders, CSV layouts and album art export for every playlist."))),
+        h("div",{className:"pe4-title-wrap"},h("div",{className:"pe4-logo"},h(Icon,{name:"download",size:22})),h("div",null,h("h1",{className:"pe4-title"},"Playlist Exporter v4.2.7"),h("p",{className:"pe4-subtitle"},"Independent export profiles, schedules, folders, CSV layouts and album art export for every playlist."))),
         h("div",{className:"pe4-header-actions"},
           h(StatusPill,{status}),
           h("button",{type:"button",className:"pe4-button",onClick:()=>openPlaylistExporter("settings")},h(Icon,{name:"settings",size:15}),"Settings")
@@ -1295,7 +1363,7 @@ function PlaylistExporterSettings() {
           h("section",{className:"pe4-settings-card"},
             h("h2",null,"Extension"),
             h("p",null,"Playlist-specific export options are configured from the main Exporter."),
-            h("div",{className:"pe4-settings-row"},h("strong",null,"Version"),h("span",{className:"pe4-settings-value"},"4.2.6")),
+            h("div",{className:"pe4-settings-row"},h("strong",null,"Version"),h("span",{className:"pe4-settings-value"},"4.2.7")),
             h("div",{className:"pe4-settings-row"},h("strong",null,"Automatic scheduler"),h("span",{className:"pe4-settings-value"},autoCount?`${autoCount} playlist${autoCount===1?"":"s"} enabled`:"No schedules enabled")),
             h("div",{className:"pe4-settings-row"},h("strong",null,"Custom folders"),h("span",{className:"pe4-settings-value"},folderPickerSupported?"Supported by this Spotify build":"Unavailable in this Spotify build"))
           ),
@@ -1508,7 +1576,7 @@ if (Spicetify.Menu?.Item) {
   }
 }
 
-console.info("[Playlist Exporter] Extension 4.2.6 loaded.");
+console.info("[Playlist Exporter] Extension 4.2.7 loaded.");
   }
 
   init();
