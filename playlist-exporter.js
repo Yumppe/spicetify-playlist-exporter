@@ -22,7 +22,7 @@
     if (window.__playlistExporterV4ExtensionLoaded) return;
     window.__playlistExporterV4ExtensionLoaded = true;
 
-// Playlist Exporter 4.2.7 — Extension build
+// Playlist Exporter 4.2.8 — Extension build
 // Spicetify extension: per-playlist CSV profiles, scheduling, presets, persistent summaries, album art export.
 
 const React = Spicetify.React;
@@ -82,6 +82,8 @@ const ALL_COLUMN_IDS = COLUMN_DEFS.map((column) => column.id);
 const AUDIO_ANALYSIS_COLUMN_IDS = new Set(["key", "loudness", "mode", "tempo", "time_signature"]);
 const ARTIST_GENRE_CACHE = new Map();
 const AUDIO_ANALYSIS_CACHE = new Map();
+const ALBUM_GRAPHQL_CACHE = new Map();
+const TRACK_GRAPHQL_CACHE = new Map();
 
 const SORT_FIELDS = [
   ["primary_artist", "Primary artist"],
@@ -573,7 +575,10 @@ async function enrichPlaylist(row) {
   const baseUri=normalizeUri(row?.link||row?.uri||row?.playlist?.uri||row?.playlist?.link); const id=getPlaylistId(baseUri); if(!id)return null;
   let metadata=null,webData=null;
   if(Spicetify.Platform?.PlaylistAPI?.getMetadata){ try{metadata=await Spicetify.Platform.PlaylistAPI.getMetadata(baseUri);}catch{} }
-  try{webData=await cosmosGet(`https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}?fields=id,name,uri,images,owner,items(total),tracks(total)`);}catch{}
+  // only hit web api for playlist metadata if desktop PlaylistAPI didn't give us a count
+  if(!metadata||numericValue(metadata?.totalLength,metadata?.unfilteredTotalLength,metadata?.length)==null){
+    try{webData=await cosmosGet(`https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}?fields=id,name,uri,images,owner,items(total),tracks(total)`);}catch{}
+  }
   if(!metadata){ try{const internal=await cosmosGet(`sp://core-playlist/v1/playlist/${baseUri}/metadata`,{policy:{name:true,picture:true}});metadata=internal?.metadata||internal?.playlist||internal;}catch{} }
   return normalizePlaylistMetadata(row,metadata,webData);
 }
@@ -637,21 +642,21 @@ function normalizeTrackRow(row,index=0) {
   return {
     uri,id,name:String(name||"").trim(),artists,artist_ids:artistIds,duration_ms:durationMs,
     album_name:firstDefined(album?.name,track?.album_name,row?.album_name,metadata?.album_name,metadata?.album_title,"") || "",
-    album_type:firstDefined(album?.album_type,track?.album_type,row?.album_type,"") || "",
-    album_id:firstDefined(album?.id,idFromUri(album?.uri,"album"),"") || "",
-    album_image_url:firstDefined(pickAlbumImageUrl(album?.images),pickAlbumImageUrl(track?.album?.images),spotifyImageUrl(metadata?.album_image_url),spotifyImageUrl(metadata?.entity_pic_url),"") || "",
-    release_date:firstDefined(album?.release_date,track?.release_date,row?.release_date,metadata?.release_date,"") || "",
-    release_date_precision:firstDefined(album?.release_date_precision,track?.release_date_precision,row?.release_date_precision,"") || "",
-    track_number:numericValue(track?.track_number,row?.track_number,metadata?.track_number),
-    disc_number:numericValue(track?.disc_number,row?.disc_number,metadata?.disc_number),
-    explicit:firstDefined(track?.explicit,row?.explicit,metadata?.explicit,null),
-    isrc:firstDefined(track?.external_ids?.isrc,row?.external_ids?.isrc,metadata?.isrc,"") || "",
+    album_type:firstDefined(album?.album_type,album?.albumType,album?.type,track?.album_type,track?.albumType,row?.album_type,"") || "",
+    album_id:firstDefined(album?.id,idFromUri(album?.uri||album?.link,"album"),idFromUri(track?.albumUri||track?.album_uri,"album"),"") || "",
+    album_image_url:firstDefined(pickAlbumImageUrl(album?.images),pickAlbumImageUrl(album?.sources),pickAlbumImageUrl(album?.coverArt?.sources),pickAlbumImageUrl(track?.album?.images),spotifyImageUrl(metadata?.album_image_url),spotifyImageUrl(metadata?.entity_pic_url),"") || "",
+    release_date:firstDefined(album?.release_date,album?.releaseDate,track?.release_date,track?.releaseDate,row?.release_date,row?.releaseDate,metadata?.release_date,"") || "",
+    release_date_precision:firstDefined(album?.release_date_precision,album?.releaseDatePrecision,track?.release_date_precision,row?.release_date_precision,"") || "",
+    track_number:numericValue(track?.track_number,track?.trackNumber,row?.track_number,row?.trackNumber,metadata?.track_number),
+    disc_number:numericValue(track?.disc_number,track?.discNumber,row?.disc_number,row?.discNumber,metadata?.disc_number),
+    explicit:firstDefined(track?.explicit,track?.isExplicit,row?.explicit,row?.isExplicit,metadata?.explicit,null),
+    isrc:firstDefined(track?.external_ids?.isrc,track?.externalIds?.isrc,row?.external_ids?.isrc,metadata?.isrc,"") || "",
     spotify_url:firstDefined(externalUrls?.spotify,track?.externalUrl,row?.externalUrl,id?`https://open.spotify.com/track/${id}`:"") || "",
     playlist_position:index+1,
     added_at:firstDefined(row?.added_at,row?.addedAt,row?.addTime,row?.added_time,row?.metadata?.added_at,"") || "",
     added_by:normalizeAddedBy(firstDefined(row?.added_by,row?.addedBy,row?.creator,row?.added_by_user,null)),
     is_local:isLocal,
-    is_playable:firstDefined(track?.is_playable,row?.is_playable,metadata?.is_playable,null),
+    is_playable:firstDefined(track?.is_playable,track?.isPlayable,track?.playability?.playable,row?.is_playable,row?.isPlayable,metadata?.is_playable,null),
     restriction:typeof restriction==="string"?restriction:""
   };
 }
@@ -785,8 +790,137 @@ async function enrichRequestedMetadata(tracks,profile,warnings) {
   return tracks;
 }
 
+function formatGraphQLDate(dateObj) {
+  if(!dateObj||typeof dateObj!=="object")return { release_date:"", release_date_precision:"" };
+  const prec=typeof dateObj.precision==="string"?dateObj.precision.toLowerCase():"";
+  const iso=typeof dateObj.isoString==="string"?dateObj.isoString.trim():"";
+  if(iso&&/^\d{4}/.test(iso)){
+    if(prec==="year")return { release_date:iso.slice(0,4), release_date_precision:"year" };
+    if(prec==="month"&&iso.length>=7)return { release_date:iso.slice(0,7), release_date_precision:"month" };
+    if(iso.length>=10)return { release_date:iso.slice(0,10), release_date_precision:prec||"day" };
+    return { release_date:iso.slice(0,4), release_date_precision:prec||"year" };
+  }
+  if(Number.isFinite(Number(dateObj.year)))return { release_date:String(dateObj.year), release_date_precision:prec||"year" };
+  return { release_date:"", release_date_precision:"" };
+}
+
+async function fetchTrackDetailsGraphQL(tracks,profile) {
+  const gql=Spicetify.GraphQL;
+  const defs=gql?.Definitions;
+  if(typeof gql?.Request!=="function"||!defs)return tracks;
+  const cols=new Set(profile?.columns||[]);
+  const needAlbumData=cols.size===0||cols.has("release_date")||cols.has("release_year")||cols.has("album_type")||cols.has("album_art_url");
+  const needTrackOnlyData=cols.has("track_number")||cols.has("explicit");
+
+  // 1) dedupe by album id first so a big playlist makes way fewer requests
+  if(defs.getAlbum&&needAlbumData){
+    const byAlbum=new Map();
+    tracks.forEach((track,index)=>{
+      if(track.is_local||!track.album_id)return;
+      if(track.release_date&&track.album_type&&track.album_image_url)return;
+      if(!byAlbum.has(track.album_id))byAlbum.set(track.album_id,[]);
+      byAlbum.get(track.album_id).push(index);
+    });
+    const albumIds=Array.from(byAlbum.keys());
+    let cursor=0;
+    async function albumWorker(){
+      while(cursor<albumIds.length){
+        const albumId=albumIds[cursor++];
+        let info=ALBUM_GRAPHQL_CACHE.get(albumId);
+        if(!info){
+          try{
+            const res=await gql.Request(defs.getAlbum,{ uri:`spotify:album:${albumId}`, locale:"", offset:0, limit:1 });
+            const union=res?.data?.albumUnion;
+            if(union&&typeof union==="object"){
+              const d=formatGraphQLDate(union.date);
+              info={
+                release_date:d.release_date,
+                release_date_precision:d.release_date_precision,
+                album_type:typeof union.type==="string"?union.type.toLowerCase():"",
+                album_image_url:pickAlbumImageUrl(union.coverArt?.sources)
+              };
+              ALBUM_GRAPHQL_CACHE.set(albumId,info);
+            }
+          }catch{}
+        }
+        if(!info)continue;
+        for(const idx of byAlbum.get(albumId)||[]){
+          const t=tracks[idx];
+          tracks[idx]={
+            ...t,
+            release_date:t.release_date||info.release_date,
+            release_date_precision:t.release_date_precision||info.release_date_precision,
+            album_type:t.album_type||info.album_type,
+            album_image_url:t.album_image_url||info.album_image_url
+          };
+        }
+      }
+    }
+    if(albumIds.length)await Promise.all(Array.from({length:Math.min(6,albumIds.length)},albumWorker));
+  }
+
+  // 2) use getTrack for anything still missing release_date or needing track_number/explicit
+  if(defs.getTrack){
+    const byUri=new Map();
+    tracks.forEach((track,index)=>{
+      if(track.is_local||!track.uri||!track.uri.startsWith("spotify:track:"))return;
+      const missingRelease=needAlbumData&&!track.release_date;
+      const missingTrackFields=needTrackOnlyData&&(track.track_number==null||track.explicit==null);
+      if(!missingRelease&&!missingTrackFields)return;
+      if(!byUri.has(track.uri))byUri.set(track.uri,[]);
+      byUri.get(track.uri).push(index);
+    });
+    const uris=Array.from(byUri.keys());
+    let cursor=0;
+    async function trackWorker(){
+      while(cursor<uris.length){
+        const uri=uris[cursor++];
+        let info=TRACK_GRAPHQL_CACHE.get(uri);
+        if(!info){
+          try{
+            const res=await gql.Request(defs.getTrack,{ uri });
+            const union=res?.data?.trackUnion;
+            if(union&&typeof union==="object"){
+              const d=formatGraphQLDate(union.albumOfTrack?.date);
+              const rating=union.contentRating?.label;
+              info={
+                release_date:d.release_date,
+                release_date_precision:d.release_date_precision,
+                album_type:typeof union.albumOfTrack?.type==="string"?union.albumOfTrack.type.toLowerCase():"",
+                track_number:numericValue(union.trackNumber),
+                explicit:rating==="EXPLICIT"?true:rating==="NONE"?false:null
+              };
+              TRACK_GRAPHQL_CACHE.set(uri,info);
+            }
+          }catch{}
+        }
+        if(!info)continue;
+        for(const idx of byUri.get(uri)||[]){
+          const t=tracks[idx];
+          tracks[idx]={
+            ...t,
+            release_date:t.release_date||info.release_date,
+            release_date_precision:t.release_date_precision||info.release_date_precision,
+            album_type:t.album_type||info.album_type,
+            track_number:t.track_number??info.track_number,
+            explicit:t.explicit??info.explicit
+          };
+        }
+      }
+    }
+    if(uris.length)await Promise.all(Array.from({length:Math.min(6,uris.length)},trackWorker));
+  }
+  return tracks;
+}
+
 async function prepareTracksForExport(tracks,profile,warnings) {
-  await fetchTrackDetailsBatch(tracks,warnings);
+  // try Spicetify GraphQL first since /v1/tracks can be dead on desktop clients
+  await fetchTrackDetailsGraphQL(tracks,profile);
+  const cols=new Set(profile?.columns||[]);
+  const needsIsrc=cols.has("isrc")||profile?.duplicateMode==="recording";
+  const needsWebOnly=needsIsrc||cols.has("disc_number");
+  const stillMissingRelease=(cols.size===0||cols.has("release_date")||cols.has("release_year"))&&tracks.some((t)=>!t.is_local&&t.id&&!t.release_date);
+  if(stillMissingRelease||needsWebOnly)await fetchTrackDetailsBatch(tracks,warnings);
   await enrichRequestedMetadata(tracks,profile,warnings);
   return tracks;
 }
@@ -1228,7 +1362,7 @@ function PlaylistExporterApp() {
     h("style",{dangerouslySetInnerHTML:{__html:APP_CSS}}),
     h("main",{className:"pe4-app"},
       h("header",{className:"pe4-header"},
-        h("div",{className:"pe4-title-wrap"},h("div",{className:"pe4-logo"},h(Icon,{name:"download",size:22})),h("div",null,h("h1",{className:"pe4-title"},"Playlist Exporter v4.2.7"),h("p",{className:"pe4-subtitle"},"Independent export profiles, schedules, folders, CSV layouts and album art export for every playlist."))),
+        h("div",{className:"pe4-title-wrap"},h("div",{className:"pe4-logo"},h(Icon,{name:"download",size:22})),h("div",null,h("h1",{className:"pe4-title"},"Playlist Exporter v4.2.8"),h("p",{className:"pe4-subtitle"},"Independent export profiles, schedules, folders, CSV layouts and album art export for every playlist."))),
         h("div",{className:"pe4-header-actions"},
           h(StatusPill,{status}),
           h("button",{type:"button",className:"pe4-button",onClick:()=>openPlaylistExporter("settings")},h(Icon,{name:"settings",size:15}),"Settings")
@@ -1363,7 +1497,7 @@ function PlaylistExporterSettings() {
           h("section",{className:"pe4-settings-card"},
             h("h2",null,"Extension"),
             h("p",null,"Playlist-specific export options are configured from the main Exporter."),
-            h("div",{className:"pe4-settings-row"},h("strong",null,"Version"),h("span",{className:"pe4-settings-value"},"4.2.7")),
+            h("div",{className:"pe4-settings-row"},h("strong",null,"Version"),h("span",{className:"pe4-settings-value"},"4.2.8")),
             h("div",{className:"pe4-settings-row"},h("strong",null,"Automatic scheduler"),h("span",{className:"pe4-settings-value"},autoCount?`${autoCount} playlist${autoCount===1?"":"s"} enabled`:"No schedules enabled")),
             h("div",{className:"pe4-settings-row"},h("strong",null,"Custom folders"),h("span",{className:"pe4-settings-value"},folderPickerSupported?"Supported by this Spotify build":"Unavailable in this Spotify build"))
           ),
@@ -1576,7 +1710,7 @@ if (Spicetify.Menu?.Item) {
   }
 }
 
-console.info("[Playlist Exporter] Extension 4.2.7 loaded.");
+console.info("[Playlist Exporter] Extension 4.2.8 loaded.");
   }
 
   init();
